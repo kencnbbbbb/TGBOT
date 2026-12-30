@@ -1,55 +1,99 @@
-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-import sqlite3,json,secrets,pathlib
-root=pathlib.Path(__file__).resolve().parents[1]
-def connect():
-    db=sqlite3.connect(root/'demo.sqlite')
-    db.execute('create table if not exists orders(id integer primary key, buyer text, items text, status text)')
-    db.execute('create table if not exists descriptions(product integer primary key, body text not null)')
-    return db
+"""Loopback-only DropStore development server."""
+import json
+import secrets
+import time
+import re
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from store import initialize, buyer_id, transaction, snapshot, mutate, Problem
+
+ROOT = Path(__file__).resolve().parents[1]
+DB = ROOT/'shop.sqlite'
+PORT = 8779
+HOST = f'127.0.0.1:{PORT}'
+KEY = secrets.token_urlsafe(24)
+admins = {}
+
+
 class Handler(BaseHTTPRequestHandler):
-    def send(self,data,typ='application/json',code=200):
-        if not isinstance(data,bytes):data=json.dumps(data).encode()
+    def send(self, data, mime='application/json', code=200):
+        if not isinstance(data,bytes):
+            data=json.dumps(data).encode()
         self.send_response(code)
-        self.send_header('Content-Type',typ)
+        self.send_header('Content-Type',mime)
+        self.send_header('Content-Length',str(len(data)))
         self.send_header('Cache-Control','no-store')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('X-Content-Type-Options','nosniff')
+        for k,v in self.cookies:
+            self.send_header('Set-Cookie',f'{k}={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000')
         self.end_headers()
         self.wfile.write(data)
-    def do_GET(self):
-        name=self.path.split('?')[0][1:] or 'index.html'
-        if name=='descriptions':
-            with connect() as db:self.send(dict(db.execute('select product,body from descriptions')))
-        elif name=='orders':
-            with connect() as db:self.send(db.execute('select id,items,status from orders order by id desc').fetchall())
-        elif name in ['index.html']+[str(i)+'.jpg' for i in range(6)]:
-            self.send((root/'frontend'/name).read_bytes(),'text/html; charset=utf-8' if name.endswith('html') else 'image/jpeg')
-        else:self.send_error(404)
-    def do_POST(self):
-        if self.headers.get('Origin')!='http://127.0.0.1:8778' or self.path not in ('/orders','/descriptions'):return self.send_error(403)
+
+    def serve(self, post=False):
+        self.cookies=[]
         try:
-            n=int(self.headers['Content-Length'])
-            if not 0<n<16000:raise ValueError
-            x=json.loads(self.rfile.read(n))
-            if self.path=='/descriptions':
-                i,body=x['product'],x['body']
-                if type(i)!=int or not 0<=i<6 or not isinstance(body,str) or len(body)>1200:raise ValueError
-                with connect() as db:
-                    db.execute('insert or replace into descriptions values(?,?)',(i,body.strip()))
-                return self.send(True)
-            with connect() as db:
-                db.execute('begin immediate')
-                busy={i for row, in db.execute("select items from orders where status='Резерв'") for i in json.loads(row)}
-                if 'items' in x:
-                    items=x['items']; buyer=x['buyer']
-                    if not (isinstance(items,list) and 0<len(items)<=6 and all(type(i)==int and 0<=i<6 for i in items) and len(set(items))==len(items) and isinstance(buyer,str) and buyer):raise ValueError
-                    if db.execute("select 1 from orders where buyer=? and status='Новая'",(buyer,)).fetchone():return self.send('Уже есть заявка на рассмотрении')
-                    if busy.intersection(items):return self.send('Товар уже в резерве')
-                    db.execute("insert into orders(buyer,items,status) values(?,?,'Новая')",(buyer,json.dumps(items)))
+            if self.headers.get('Host')!=HOST:
+                raise Problem('Используйте '+HOST,403)
+            action=self.path.split('?')[0][1:]
+            if not post and (action in ('','index.html') or re.fullmatch('[0-5]\.jpg',action)):
+                file=ROOT/'frontend'/(action or 'index.html')
+                return self.send(file.read_bytes(),'image/jpeg' if action.endswith('.jpg') else 'text/html;charset=utf-8')
+            cookie=SimpleCookie(self.headers.get('Cookie',''))
+            buyer=cookie['ds_buyer'].value if 'ds_buyer' in cookie else ''
+            session=cookie['ds_admin'].value if 'ds_admin' in cookie else ''
+            seller=admins.get(session,0)>time.time()
+            if not post:
+                if action!='state':
+                    raise Problem('Нет страницы',404)
+                if not re.fullmatch('[A-Za-z0-9_-]{43}',buyer):
+                    buyer=secrets.token_urlsafe(32)
+                    self.cookies.append(('ds_buyer',buyer))
+                with transaction(DB) as db:
+                    result=snapshot(db,buyer_id(db,buyer),seller)
+            else:
+                if self.headers.get('Origin')!='http://'+HOST or self.headers.get_content_type()!='application/json':
+                    raise Problem('Недопустимый источник',403)
+                length=int(self.headers.get('Content-Length','0'))
+                if not 0<length<=16000 or not buyer:
+                    raise Problem('Обновите страницу')
+                payload=json.loads(self.rfile.read(length))
+                if action=='login':
+                    if not secrets.compare_digest(str(payload['key']).encode(),KEY.encode()):
+                        raise Problem('Неверный код продавца',403)
+                    session=secrets.token_urlsafe(32)
+                    admins[session]=time.time()+8*3600
+                    self.cookies.append(('ds_admin',session))
+                    result=True
+                elif action=='logout':
+                    admins.pop(session,None)
+                    result=True
                 else:
-                    status=x['status']
-                    if status not in ['Резерв','Отменена']:raise ValueError
-                    items,old=db.execute('select items,status from orders where id=?',(x['id'],)).fetchone()
-                    if status=='Резерв' and (old!='Новая' or busy.intersection(json.loads(items))):return self.send('Резерв недоступен')
-                    db.execute('update orders set status=? where id=?',(status,x['id']))
-            self.send(True)
-        except (ValueError,TypeError,KeyError,AssertionError):self.send_error(400)
-if __name__=='__main__':ThreadingHTTPServer(('127.0.0.1',8778),Handler).serve_forever()
+                    with transaction(DB) as db:
+                        result=mutate(db,buyer_id(db,buyer),seller,action,payload)
+            self.send(result)
+        except Problem as ex:
+            self.send({'error':str(ex)},code=ex.code)
+        except (ValueError,TypeError,KeyError,UnicodeError,RecursionError):
+            self.send({'error':'Проверьте данные'},code=400)
+
+    def do_GET(self):
+        self.serve()
+
+    def do_POST(self):
+        self.serve(True)
+
+
+if __name__=='__main__':
+    server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+    initialize(DB,ROOT/'demo.sqlite')
+    print('DropStore http://'+HOST,flush=True)
+    if __import__('sys').stdout.isatty():
+        print('Код продавца:',KEY,flush=True)
+    folder=ROOT/'.private'
+    folder.mkdir(mode=0o700,exist_ok=True)
+    keyfile=folder/'seller.txt'
+    keyfile.touch(mode=0o600)
+    keyfile.write_text(KEY)
+    server.serve_forever()
