@@ -1,187 +1,262 @@
-"""Local demo only. Never expose this development server to the internet."""
+"""Single-process loopback demo. Build one app per configured registry."""
 
-import json, os, re, secrets, time, threading
+import asyncio, json, os, re, secrets, time
 from pathlib import Path
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import asynccontextmanager, suppress
+import uvicorn
+from fastapi import FastAPI, Request, Response, Query
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+from backend.auth import Access
 from backend.shops import prepare
-from backend.store import transaction, snapshot, mutate, buyer_id, Problem
+from backend.storage import atomic
+from backend.store import Problem, transaction, snapshot, mutate, buyer_id, log, HELD
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT = 8780
 
 
-class Server(ThreadingHTTPServer):
-    def __init__(self, address, shops):
-        super().__init__(address, Handler)
-        self.shops = shops
-        self.host = "127.0.0.1:" + str(self.server_port)
-        self.sessions = {}
-        self.lock = threading.Lock()
-
-    def session(self, slug, token, role=None, change=False):
-        with self.lock:
-            now = time.monotonic()
-            key = (slug, token)
-            if change:
-                self.sessions = {k: v for k, v in self.sessions.items() if v[1] > now}
-                self.sessions.pop(key, None)
-                if role:
-                    self.sessions[(slug, role[0])] = (role[1], now + 28800)
-                return
-            value = self.sessions.get(key)
-            if value and value[1] > now:
-                return value[0]
-            self.sessions.pop(key, None)
-            return False
+def expire_if_needed(target):
+    with atomic(target, read=True) as db:
+        due = db.execute(
+            "SELECT id FROM orders WHERE status=? AND expires<=? LIMIT 1",
+            (HELD, int(time.time())),
+        ).fetchone()
+    if due:
+        with transaction(target):
+            pass
 
 
-class Handler(BaseHTTPRequestHandler):
-    def send(self, data, mime="application/json", code=200):
-        if not isinstance(data, bytes):
-            data = json.dumps(data).encode()
-        self.send_response(code)
-        for k, v in [
-            ("Content-Type", mime),
-            ("Content-Length", str(len(data))),
-            ("Cache-Control", "no-store"),
-            ("X-Frame-Options", "DENY"),
-            ("X-Content-Type-Options", "nosniff"),
-            ("Referrer-Policy", "no-referrer"),
-        ]:
-            self.send_header(k, v)
-        for value in self.cookies:
-            self.send_header("Set-Cookie", value)
-        self.end_headers()
-        self.wfile.write(data)
+def create_app(shops, host=f"127.0.0.1:{PORT}"):
+    access = Access()
 
-    def issue(self, key, value):
-        self.cookies.append(
-            f"drop_{self.slug}_{key}={value}; HttpOnly; SameSite=Strict; Path=/{self.slug}/; Max-Age={2592000 if value else 0}"
+    async def sweep():
+        while True:
+            await asyncio.sleep(30)
+            for shop in shops.values():
+                try:
+                    await run_in_threadpool(expire_if_needed, shop.target)
+                except Exception as exc:
+                    print("Expiry check failed", type(exc).__name__)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(sweep())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    def shop_for(slug):
+        if slug not in shops:
+            raise Problem("Нет магазина", 404)
+        return shops[slug]
+
+    @app.exception_handler(Problem)
+    async def error(request, exc):
+        return JSONResponse({"error": str(exc)}, status_code=exc.code)
+
+    @app.middleware("http")
+    async def guard(request, call_next):
+        if request.headers.get("host") != host:
+            return JSONResponse({"error": "Недопустимый адрес"}, 403)
+        if request.method == "POST":
+            if (
+                request.headers.get("origin") != "http://" + host
+                or request.headers.get("content-type", "").split(";")[0]
+                != "application/json"
+            ):
+                return JSONResponse({"error": "Недопустимый источник"}, 403)
+            length = request.headers.get("content-length", "")
+            if (
+                not length.isdecimal()
+                or len(length) > 5
+                or not 0 < int(length) <= 16000
+                or "transfer-encoding" in request.headers
+            ):
+                return JSONResponse({"error": "Недопустимый размер запроса"}, 413)
+        response = await call_next(request)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+        )
+        return response
+
+    def identity(request, slug):
+        buyer = request.cookies.get(f"drop_{slug}_buyer", "")
+        admin = request.cookies.get(f"drop_{slug}_admin", "")
+        return buyer, admin, access.identify(slug, admin, buyer)
+
+    def issue(response, slug, name, value):
+        response.set_cookie(
+            f"drop_{slug}_{name}",
+            value,
+            httponly=True,
+            samesite="strict",
+            path=f"/{slug}/",
+            max_age=(28800 if name == "admin" else 2592000) if value else 0,
         )
 
-    def read_payload(self):
+    @app.get("/")
+    def index():
+        return RedirectResponse("/archive/")
+
+    @app.get("/{slug}/state")
+    def state(
+        slug: str,
+        request: Request,
+        response: Response,
+        limit: int = Query(20, ge=1, le=50),
+        offset: int = Query(0, ge=0, le=1000000),
+        history: int = Query(0, ge=0, le=1000000),
+        category: int = Query(0, ge=0, le=3),
+        size: str = Query("", max_length=40),
+        low: int = Query(0, ge=0, le=100000000),
+        high: int = Query(100000000, ge=0, le=100000000),
+        available: bool = False,
+        sort: int = Query(0, ge=0, le=3),
+        q: str = Query("", max_length=128),
+        include: str = Query("", max_length=1500),
+        kind: str = "all",
+        page: str = "catalog",
+    ):
+        shop = shop_for(slug)
         if (
-            self.headers.get("Origin") != "http://" + self.server.host
-            or self.headers.get_content_type() != "application/json"
+            kind not in ("ids", "all")
+            or page not in ("catalog", "browse", "orders")
+            or "\x00" in size + q
         ):
-            raise Problem("Недопустимый источник", 403)
-        n = int(self.headers.get("Content-Length", "0"))
-        if not 0 < n <= 16000:
-            raise Problem("Неверный размер запроса")
-        data = json.loads(self.rfile.read(n))
-        if not isinstance(data, dict):
-            raise Problem("Ожидается объект")
-        return data
+            raise Problem("Проверьте фильтры")
+        if include and not re.fullmatch(r"[0-9]{1,9}(,[0-9]{1,9}){0,99}", include):
+            raise Problem("Некорректные товары")
+        selected = tuple(map(int, include.split(","))) if include else ()
+        buyer, admin, role = identity(request, slug)
+        uid = None
+        if re.fullmatch("[a-zA-Z0-9_-]{43}", buyer):
+            with atomic(shop.target, read=True) as db:
+                row = db.execute(
+                    "SELECT id FROM buyers WHERE token=?", (buyer,)
+                ).fetchone()
+                if row:
+                    uid = row["id"]
+        if uid is None:
+            access.limit((slug, request.client.host, "new"), 120, 60)
+            buyer = secrets.token_urlsafe(32)
+            role = False
+            with transaction(shop.target) as db:
+                uid = buyer_id(db, buyer)
+            issue(response, slug, "buyer", buyer)
+        else:
+            expire_if_needed(shop.target)
+        with atomic(shop.target, read=True) as db:
+            result = snapshot(
+                db,
+                uid,
+                role,
+                limit=limit,
+                offset=offset,
+                history=history,
+                category=category,
+                size=size,
+                low=low,
+                high=high,
+                available=available,
+                sort=sort,
+                q=q,
+                include=selected,
+                kind=kind,
+                page=page,
+            )
+        result.update(name=shop.name, accent=shop.accent)
+        return result
 
-    def serve(self, post):
-        self.cookies = []
-        try:
-            if self.headers.get("Host") != self.server.host:
-                raise Problem("Недопустимый адрес", 403)
-            path = self.path.split("?")[0]
-            if not post and (path == "/" or path[1:] in self.server.shops):
-                self.send_response(302)
-                self.send_header("Location", "/archive/" if path == "/" else path + "/")
-                self.end_headers()
-                return
-            self.slug, _, action = path[1:].partition("/")
-            shop = self.server.shops.get(self.slug)
-            if not shop:
-                raise Problem("Нет магазина", 404)
-            if not post and (
-                action in ("", "index.html", "app.js", "style.css")
-                or re.fullmatch(r"[0-5]\.jpg", action)
-            ):
-                file = ROOT / "frontend" / (action or "index.html")
-                return self.send(
-                    file.read_bytes(),
-                    {
-                        ".html": "text/html;charset=utf-8",
-                        ".jpg": "image/jpeg",
-                        ".js": "text/javascript",
-                        ".css": "text/css",
-                    }[file.suffix],
+    @app.get("/{slug}/audit")
+    def audit(
+        slug: str, request: Request, before: int = Query(2**63 - 1, gt=0, le=2**63 - 1)
+    ):
+        shop = shop_for(slug)
+        if identity(request, slug)[2] != "owner":
+            raise Problem("Только для владельца", 403)
+        with atomic(shop.target, read=True) as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM audit WHERE id<? ORDER BY id DESC LIMIT 50",
+                    (before,),
                 )
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+            ]
 
-            def read(name):
-                value = cookie.get("drop_" + self.slug + "_" + name)
-                return value.value if value else ""
+    @app.post("/{slug}/{action}")
+    async def write(slug: str, action: str, request: Request, response: Response):
+        shop = shop_for(slug)
+        if action not in ("create", "change", "edit", "login", "logout"):
+            raise Problem("Нет страницы", 404)
+        try:
+            data = json.loads(await request.body())
+            if not isinstance(data, dict):
+                raise ValueError()
+            json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+        except (ValueError, RecursionError):
+            raise Problem("Проверьте данные")
+        buyer, admin, role = identity(request, slug)
+        ip = request.client.host
+        access.limit((slug, ip, "write"), 120, 60)
 
-            buyer = read("buyer")
-            admin = read("admin")
-            role = self.server.session(self.slug, admin)
-            if not post and action == "state":
-                with transaction(shop.target) as db:
-                    row = (
-                        db.execute(
-                            "SELECT id FROM buyers WHERE token=?", (buyer,)
-                        ).fetchone()
-                        if re.fullmatch("[a-zA-Z0-9_-]{43}", buyer)
-                        else None
-                    )
-                    if row:
-                        uid = row["id"]
-                    else:
-                        buyer = secrets.token_urlsafe(32)
-                        uid = buyer_id(db, buyer)
-                        self.issue("buyer", buyer)
-                    result = snapshot(db, uid, role)
-                    result.update(name=shop.name, accent=shop.accent)
-            elif post and action in ("login", "logout", "edit", "change", "create"):
-                data = self.read_payload()
+        def apply():
+            with transaction(shop.target) as db:
+                row = db.execute(
+                    "SELECT id FROM buyers WHERE token=?", (buyer,)
+                ).fetchone()
+                if not row:
+                    raise Problem("Обновите страницу", 401)
+                uid = row["id"]
                 if action == "login":
-                    key = str(data.get("key", "")).encode()
-                    role = next(
-                        (
-                            r
-                            for r, k in shop.keys.items()
-                            if secrets.compare_digest(key, k.encode())
-                        ),
-                        None,
+                    token, new_role = access.login(
+                        slug, shop.keys, data.get("key"), admin, buyer, ip
                     )
-                    if not role:
-                        raise Problem("Неверный код продавца", 403)
-                    token = secrets.token_urlsafe(32)
-                    self.server.session(self.slug, admin, (token, role), True)
-                    self.issue("admin", token)
-                    result = True
+                    issue(response, slug, "admin", token)
+                    log(db, f"{new_role}:{uid}", "login")
                 elif action == "logout":
-                    self.server.session(self.slug, admin, change=True)
-                    self.issue("admin", "")
-                    result = True
+                    access.logout(slug, admin)
+                    issue(response, slug, "admin", "")
+                    if role:
+                        log(db, f"{role}:{uid}", "logout")
                 else:
-                    with transaction(shop.target) as db:
-                        row = db.execute(
-                            "SELECT id FROM buyers WHERE token=?", (buyer,)
-                        ).fetchone()
-                        if not row:
-                            raise Problem("Обновите страницу", 401)
-                        result = mutate(db, row["id"], role, action, data)
-            else:
-                raise Problem("Нет страницы", 404)
-            self.send(result)
-        except Problem as ex:
-            self.send({"error": str(ex)}, code=ex.code)
-        except (ValueError, TypeError, KeyError, RecursionError):
-            self.send({"error": "Проверьте данные"}, code=400)
-        except Exception as exc:
-            self.log_error("Request failed: %s", type(exc).__name__)
-            self.send({"error": "Сервис временно недоступен"}, code=503)
+                    return mutate(db, uid, role, action, data, f"{role}:{uid}")
+                return True
 
-    def do_GET(self):
-        self.serve(False)
+        return await run_in_threadpool(apply)
 
-    def do_POST(self):
-        self.serve(True)
+    @app.get("/{slug}/")
+    @app.get("/{slug}/{asset}")
+    def files(slug: str, asset: str = "index.html"):
+        shop_for(slug)
+        if asset not in ("index.html", "app.js", "style.css") and not re.fullmatch(
+            r"[0-5]\.jpg", asset
+        ):
+            raise Problem("Нет страницы", 404)
+        return FileResponse(ROOT / "frontend" / asset)
+
+    return app
 
 
 if __name__ == "__main__":
-    with Server(("127.0.0.1", PORT), {}) as server:
-        server.shops = prepare(ROOT, os.getenv("DROPSTORE_DATABASE_URL"))
-        print(
-            "DropStore http://" + server.host + "/archive/ и /noir/ — коды в .private/",
-            flush=True,
-        )
-        server.serve_forever()
+    import socket
+
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", PORT))
+        app = create_app(prepare(ROOT, os.getenv("DROPSTORE_DATABASE_URL")))
+        uvicorn.Server(
+            uvicorn.Config(
+                app, proxy_headers=False, access_log=False, timeout_keep_alive=5
+            )
+        ).run(sockets=[sock])

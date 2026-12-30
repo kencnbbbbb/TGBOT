@@ -1,4 +1,4 @@
-"""One local shop. Every write and expiry check holds a single SQLite transaction."""
+"""Catalog and order rules shared by SQLite and PostgreSQL."""
 
 import json
 from backend.storage import atomic, migrate
@@ -47,10 +47,7 @@ def initialize(path, source=None, products=None):
 @contextmanager
 def transaction(path):
     with atomic(path) as db:
-        db.execute(
-            "UPDATE orders SET status=? WHERE status=? AND expires<=?",
-            (CANCELLED, HELD, int(time.time())),
-        )
+        expire(db)
         db.execute("SAVEPOINT request_write")
         try:
             yield db
@@ -70,34 +67,137 @@ def buyer_id(db, token):
     return db.execute("SELECT id FROM buyers WHERE token=?", (token,)).fetchone()["id"]
 
 
-def occupied(db):
-    return {
-        i: r["status"]
-        for r in db.execute(
-            "SELECT items,status FROM orders WHERE status IN (?,?)", (HELD, SOLD)
-        )
-        for i in json.loads(r["items"])
-    }
-
-
-def snapshot(db, uid, seller):
-    seller = seller if seller in ("manager", "owner") else False
-    query = "SELECT * FROM orders"
-    rows = db.execute(
-        query + ("" if seller else " WHERE buyer=?") + " ORDER BY id DESC",
-        () if seller else (uid,),
+def log(db, actor, event, ref=None, details=""):
+    db.execute(
+        "INSERT INTO audit(created,actor,event,ref,details) VALUES(?,?,?,?,?)",
+        (int(time.time()), actor, event, ref, details),
     )
-    orders = [dict(dict(row), items=json.loads(row["items"])) for row in rows]
+
+
+def expire(db):
+    now = int(time.time())
+    for row in db.execute(
+        "SELECT id FROM orders WHERE status=? AND expires<=?", (HELD, now)
+    ).fetchall():
+        db.execute("DELETE FROM stock WHERE oid=?", (row["id"],))
+        db.execute(
+            "UPDATE orders SET status=?,expires=NULL WHERE id=?", (CANCELLED, row["id"])
+        )
+        log(db, "system", "expired", row["id"])
+
+
+def placeholders(items):
+    return ",".join("?" for _ in items)
+
+
+def taken(db, items):
+    return db.execute(
+        f"SELECT 1 FROM stock WHERE product IN ({placeholders(items)}) LIMIT 1",
+        tuple(items),
+    ).fetchone()
+
+
+def snapshot(
+    db,
+    uid,
+    seller,
+    *,
+    limit=20,
+    offset=0,
+    history=0,
+    category=0,
+    size="",
+    low=0,
+    high=100000000,
+    available=False,
+    sort=0,
+    q="",
+    include=(),
+    kind="all",
+    page="catalog",
+):
+    seller = seller if seller in ("manager", "owner") else False
+    rows = []
+    if page in ("orders", "catalog"):
+        rows = db.execute(
+            "SELECT * FROM orders "
+            + ("" if seller else "WHERE buyer=? ")
+            + "ORDER BY id DESC LIMIT 21 OFFSET ?",
+            (history,) if seller else (uid, history),
+        ).fetchall()
+    orders = [dict(dict(row), items=json.loads(row["items"])) for row in rows[:20]]
+    extra = set(include)
+    for o in orders:
+        extra.update(o["items"])
+    clauses = ["p.price BETWEEN ? AND ?"]
+    args = [low, high]
+    if category:
+        clauses.append("p.category=?")
+        args.append(category)
+    if size:
+        clauses.append("p.size=?")
+        args.append(size)
+    if q:
+        clauses.append("p.search_text LIKE ? ESCAPE '!'")
+        args.append(
+            "%"
+            + q.strip()
+            .casefold()
+            .replace("!", "!!")
+            .replace("%", "!%")
+            .replace("_", "!_")
+            + "%"
+        )
+    if available:
+        clauses.append("NOT EXISTS(SELECT 1 FROM stock WHERE product=p.id)")
+    if kind == "ids":
+        if include:
+            clauses.append(f"p.id IN ({placeholders(include)})")
+            args.extend(include)
+        else:
+            clauses.append("1=0")
+    where = " WHERE " + " AND ".join(clauses)
+    count = db.execute("SELECT count(*) AS n FROM products p" + where, args).fetchone()[
+        "n"
+    ]
+    ordering = ["p.id", "p.price,p.id", "p.price DESC,p.id DESC", "p.id DESC"][sort]
+    select = """SELECT p.id,p.size,p.price,p.name,p.description,p.category,o.status FROM products p
+             LEFT JOIN stock s ON s.product=p.id LEFT JOIN orders o ON o.id=s.oid"""
+    products = [
+        dict(r)
+        for r in db.execute(
+            select + where + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
+            (*args, limit, offset),
+        )
+    ]
+    extra.difference_update(x["id"] for x in products)
+    linked = (
+        [
+            dict(r)
+            for r in db.execute(
+                select + f" WHERE p.id IN ({placeholders(extra)})", tuple(extra)
+            )
+        ]
+        if extra
+        else []
+    )
     return dict(
         buyer=uid,
         seller=seller,
         orders=orders,
-        busy=occupied(db),
-        products=[dict(r) for r in db.execute("SELECT * FROM products ORDER BY id")],
+        moreOrders=len(rows) > 20,
+        busy={r["id"]: r["status"] for r in products + linked if r["status"]},
+        products=products,
+        linked=linked,
+        total=count,
+        sizes=[
+            r["size"]
+            for r in db.execute("SELECT DISTINCT size FROM products ORDER BY size")
+        ],
     )
 
 
-def mutate(db, uid, seller, action, data):
+def mutate(db, uid, seller, action, data, actor=None):
     if not isinstance(data, dict):
         raise Problem("Ожидается объект")
     now = int(time.time())
@@ -106,12 +206,16 @@ def mutate(db, uid, seller, action, data):
         if (
             not isinstance(items, list)
             or not 1 <= len(items) <= 10
-            or any(type(i) != int for i in items)
+            or any(type(i) != int or not 0 <= i < 2**31 for i in items)
             or len(set(items)) != len(items)
         ):
             raise Problem("Некорректная корзина")
         prices = {
-            r["id"]: r["price"] for r in db.execute("SELECT id,price FROM products")
+            r["id"]: r["price"]
+            for r in db.execute(
+                f"SELECT id,price FROM products WHERE id IN ({placeholders(items)})",
+                tuple(items),
+            )
         }
         if not set(items) <= prices.keys():
             raise Problem("Товар не найден", 404)
@@ -128,7 +232,7 @@ def mutate(db, uid, seller, action, data):
                 >= limit
             ):
                 raise Problem("Лимит заявок. Попробуйте позже", 429)
-        if set(items) & occupied(db).keys():
+        if taken(db, items):
             raise Problem("Товар уже занят", 409)
         total = sum(prices[i] for i in items)
         if type(data.get("total")) != int or data["total"] != total:
@@ -137,7 +241,9 @@ def mutate(db, uid, seller, action, data):
             "INSERT INTO orders(buyer,items,total,status,created) VALUES(?,?,?,?,?) RETURNING id",
             (uid, json.dumps(items), total, NEW, now),
         )
-        return {"id": cur.fetchone()["id"]}
+        oid = cur.fetchone()["id"]
+        log(db, "buyer:" + str(uid), "created", oid)
+        return {"id": oid}
     if seller != "owner" and not (seller == "manager" and action == "change"):
         raise Problem("Только для продавца", 403)
     oid = data.get("id")
@@ -153,11 +259,17 @@ def mutate(db, uid, seller, action, data):
             or not 1 <= price <= 100000000
         ):
             raise Problem("Проверьте цену и описание")
+        old = db.execute(
+            "SELECT name,price FROM products WHERE id=?", (oid,)
+        ).fetchone()
+        if not old:
+            raise Problem("Товар не найден", 404)
         if not db.execute(
-            "UPDATE products SET description=?,price=? WHERE id=?",
-            (text.strip(), price, oid),
+            "UPDATE products SET description=?,price=?,search_text=? WHERE id=?",
+            (text.strip(), price, (old["name"] + " " + text.strip()).casefold(), oid),
         ).rowcount:
             raise Problem("Товар не найден", 404)
+        log(db, actor or seller, "edited", oid, str(old["price"]) + " → " + str(price))
     elif action == "change":
         status = data.get("status")
         row = db.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
@@ -167,8 +279,14 @@ def mutate(db, uid, seller, action, data):
             row["status"], []
         ):
             raise Problem("Этот переход недоступен", 409)
-        if status == HELD and set(json.loads(row["items"])) & occupied(db).keys():
+        if status == HELD and taken(db, json.loads(row["items"])):
             raise Problem("Товар уже занят", 409)
+        if status == HELD:
+            for i in json.loads(row["items"]):
+                db.execute("INSERT INTO stock VALUES(?,?)", (i, oid))
+        elif status == CANCELLED:
+            db.execute("DELETE FROM stock WHERE oid=?", (oid,))
+        log(db, actor or seller, "status", oid, status)
         db.execute(
             "UPDATE orders SET status=?,expires=? WHERE id=?",
             (status, now + 1800 if status == HELD else None, oid),

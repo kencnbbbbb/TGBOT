@@ -6,7 +6,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from backend.app import Server, prepare
+from backend.app import create_app, prepare
+from fastapi.testclient import TestClient
 
 
 class ApiTest(unittest.TestCase):
@@ -17,39 +18,29 @@ class ApiTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.shops = self.make_shops(Path(tmp.name))
-        self.server = Server(("127.0.0.1", 0), self.shops)
-        threading.Thread(
-            target=self.server.serve_forever,
-            kwargs={"poll_interval": 0.02},
-            daemon=True,
-        ).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
+        self.host = "127.0.0.1:8780"
+        self.client = TestClient(create_app(self.shops), base_url="http://" + self.host)
+        self.addCleanup(self.client.close)
         self.sessions = {}
 
     def call(self, user, path, data=None, status=200, shop="archive", origin=None):
-        host = self.server.host
+        host = self.host
         cookies = self.sessions.setdefault(user, {})
         headers = {
             "Origin": origin or "http://" + host,
             "Content-Type": "application/json",
             "Cookie": "; ".join(cookies.values()),
         }
-        conn = http.client.HTTPConnection(host, timeout=4)
-        conn.request(
+        res = self.client.request(
             "POST" if data is not None else "GET",
             "/" + shop + "/" + path,
-            json.dumps(data) if data is not None else None,
-            headers,
+            content=json.dumps(data) if data is not None else None,
+            headers=headers,
         )
-        res = conn.getresponse()
-        for key, value in res.getheaders():
-            if key.lower() == "set-cookie":
-                cookies[value.split("=")[0]] = value.split(";")[0]
-        body = res.read()
-        conn.close()
-        self.assertEqual(res.status, status, body[:120])
-        return json.loads(body)
+        for value in res.headers.get_list("set-cookie"):
+            cookies[value.split("=")[0]] = value.split(";")[0]
+        self.assertEqual(res.status_code, status, res.content[:120])
+        return res.json()
 
     def test_order_and_permissions(self):
         call = self.call
