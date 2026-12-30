@@ -1,3 +1,5 @@
+import os
+import secrets
 import http.client
 import json
 import tempfile
@@ -8,10 +10,13 @@ from backend.app import Server, prepare
 
 
 class ApiTest(unittest.TestCase):
+    def make_shops(self, root):
+        return prepare(root)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.shops = prepare(Path(tmp.name))
+        self.shops = self.make_shops(Path(tmp.name))
         self.server = Server(("127.0.0.1", 0), self.shops)
         threading.Thread(
             target=self.server.serve_forever,
@@ -99,3 +104,30 @@ class ApiTest(unittest.TestCase):
         c("s", "change", dict(id=order["id"], status="Резерв"))
         self.assertEqual(c("a", "state")["busy"]["0"], "Резерв")
         c("s", "edit", dict(id=0, price=100, description="тест"), 403)
+
+
+@unittest.skipUnless(
+    os.getenv("TEST_DATABASE_URL"), "Set TEST_DATABASE_URL to run PostgreSQL HTTP tests"
+)
+class PostgresApiTest(ApiTest):
+    def make_shops(self, root):
+        from unittest.mock import patch
+        from backend.storage import Postgres
+        from psycopg import connect, sql
+
+        def isolated(url, schema):
+            target = Postgres(url, "drop_test_" + secrets.token_hex(8))
+
+            def cleanup():
+                with connect(url) as db:
+                    db.execute(
+                        sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                            sql.Identifier(target.schema)
+                        )
+                    )
+
+            self.addCleanup(cleanup)
+            return target
+
+        with patch("backend.shops.Postgres", side_effect=isolated):
+            return prepare(root, os.environ["TEST_DATABASE_URL"])
