@@ -2,7 +2,7 @@ const shop = location.pathname.split('/')[1]
 const saved = k => {
     try {
         const a = JSON.parse(localStorage.getItem(shop + ':' + k));
-        return Array.isArray(a) ? [...new Set(a)] : []
+        return Array.isArray(a) ? [...new Set(a.filter(i => Number.isSafeInteger(i) && i >= 0 && i < 1e9))].slice(0, k === 'cart' ? 10 : 100) : []
     } catch {
         return []
     }
@@ -32,9 +32,13 @@ let page = 0,
     cart = saved('cart')
 
 function toggle(a, i) {
+    if (!a.includes(i) && a.length >= (a === cart ? 10 : 100)) {
+        $('#msg').textContent = 'Лимит списка достигнут';
+        return
+    }
     a.includes(i) ? a.splice(a.indexOf(i), 1) : a.push(i);
     persist();
-    draw()
+    go(page, offset, historyOffset)
 }
 let p = [],
     ids = [],
@@ -54,32 +58,115 @@ async function api(action, data) {
     if (!response.ok) throw Error(result.error || 'Ошибка сервера')
     return result
 }
-async function go(n) {
-    const current = ++generation;
+
+const escapeText = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", "&#39;")
+let sizes = [],
+    total = 0,
+    offset = 0,
+    historyOffset = 0,
+    moreOrders = false,
+    delay
+const chunk = 4
+
+function pagination(start, count, step, handler) {
+    if (count <= step && !start) return ''
+    return `<div class="line pager"><button onclick="${handler}(${start-step})" ${start?'':'disabled'}>← Назад</button><small>Стр. ${start/step+1}</small><button onclick="${handler}(${start+step})" ${start+step<count?'':'disabled'}>Далее →</button></div>`
+}
+
+function catalogAt(start) {
+    go(page, start, historyOffset)
+}
+
+function historyAt(start) {
+    go(3, offset, start)
+}
+
+function refreshFilters() {
+    clearTimeout(delay)
+    generation++
+    delay = setTimeout(() => go(0, 0, 0, true), 180)
+}
+async function go(n, start = 0, hist = 0, onlyGrid = false) {
+    clearTimeout(delay)
+    const current = ++generation
     $('#msg').textContent = ''
     try {
-        const state = await api('state')
+        const params = new URLSearchParams({
+            limit: chunk,
+            offset: start,
+            history: hist,
+            page: n === 3 ? 'orders' : 'browse',
+            sort: 3
+        })
+        if (n === 0) {
+            Object.entries({
+                q,
+                category: cat,
+                low: low || 0,
+                high: high || 100000000,
+                size,
+                available,
+                sort: sort || 3
+            }).forEach(([k, v]) => params.set(k, v))
+        }
+        if (n === 1 || n === 2) {
+            params.set('kind', 'ids')
+            params.set('include', (n === 1 ? fav : cart).join(','))
+            if (n === 2) params.set('limit', 10)
+        }
+        const state = await api('state?' + params)
         if (current !== generation) return
+        if (start >= state.total && start > 0) return go(n, 0, hist)
+        offset = start;
+        historyOffset = hist;
+        moreOrders = state.moreOrders
+        total = state.total;
+        sizes = state.sizes.map(escapeText)
         $('header strong').textContent = state.name
         document.documentElement.style.setProperty('--accent', state.accent)
         document.documentElement.style.setProperty('--ink', shop === 'archive' ? '#111' : 'white')
         p = [];
         desc = {}
-        for (const item of state.products) {
-            p[item.id] = [item.name, item.category, item.size, item.price]
+        for (const item of [...state.products, ...state.linked]) {
+            p[item.id] = [escapeText(item.name), item.category, escapeText(item.size), item.price]
             desc[item.id] = item.description
         }
-        ids = state.products.map(x => x.id).reverse()
-        cart = cart.filter(i => ids.includes(i))
-        fav = fav.filter(i => ids.includes(i))
+        ids = state.products.map(x => x.id)
+        if (n === 2) cart = cart.filter(i => p[i])
         orders = state.orders;
         availability = state.busy;
         busy = Object.keys(availability).map(Number)
         seller = state.seller;
         customer = state.buyer
         $('header button').textContent = seller ? 'Управление ↗' : 'Продавец ↗'
-        page = n;
-        draw()
+        page = n
+        if (onlyGrid && $('.grid')) grid()
+        else draw()
+    } catch (e) {
+        if (current === generation) $('#msg').textContent = e.message
+    }
+}
+async function journal(before = '') {
+    try {
+        const rows = await api('audit' + (before ? '?before=' + before : ''))
+        if (!d.open) d.showModal()
+        const labels = {
+            created: 'Заявка',
+            expired: 'Резерв истёк',
+            edited: 'Товар изменён',
+            status: 'Статус заказа',
+            login: 'Вход',
+            logout: 'Выход'
+        }
+        d.innerHTML = '<div class=line><h2>Журнал</h2><button onclick="d.close()">✕</button></div>'
+        for (const row of rows) {
+            const entry = document.createElement('p')
+            entry.className = 'row'
+            entry.textContent = [new Date(row.created * 1000).toLocaleString('ru'), row.actor, labels[row.event] || row.event, row.ref === null ? '' : '№' + row.ref, row.details].filter(Boolean).join(' · ')
+            d.append(entry)
+        }
+        if (rows.length === 50) d.insertAdjacentHTML('beforeend', `<button onclick="journal(${rows.at(-1).id})">Ранее</button>`)
+        d.scrollTop = 0
     } catch (e) {
         $('#msg').textContent = e.message
     }
@@ -127,7 +214,7 @@ async function saveText(product, button) {
             price: Number($('#cost').value)
         })
         d.close()
-        await go(3)
+        await go(3, offset, historyOffset)
         $('#msg').textContent = 'Описание сохранено · ' + p[product][0]
     } catch {
         button.disabled = false;
@@ -145,28 +232,23 @@ function resetFilters() {
     low = high = size = q = '';
     available = false;
     sort = cat = 0;
-    draw()
+    go(0)
 }
 
 function filters() {
     return `<section class=filters>
- <label>От, ₽<input type=number min=0 placeholder="0" oninput="low=this.value;grid()"></label>
- <label>До, ₽<input type=number min=0 placeholder="Без лимита" oninput="high=this.value;grid()"></label>
- <label>Размер<select onchange="size=this.value;grid()"><option value="">Все</option>${p.map(x=>`<option ${x[2]===size?'selected':''}>${x[2]}</option>`).join('')}</select></label>
- </section><div class="line tools"><label><input type=checkbox ${available?'checked':''} onchange="available=this.checked;grid()"> В наличии</label>
- <select aria-label="Сортировка" onchange="sort=this.selectedIndex;grid()">${['По умолчанию','Сначала дешевле','Сначала дороже'].map((x,i)=>`<option ${i===sort?'selected':''}>${x}</option>`).join('')}</select></div>
+ <label>От, ₽<input type=number min=0 placeholder="0" oninput="low=this.value;refreshFilters()"></label>
+ <label>До, ₽<input type=number min=0 placeholder="Без лимита" oninput="high=this.value;refreshFilters()"></label>
+ <label>Размер<select onchange="size=this.value;refreshFilters()"><option value="">Все</option>${sizes.map(x=>`<option ${x===size?'selected':''}>${x}</option>`).join('')}</select></label>
+ </section><div class="line tools"><label><input type=checkbox ${available?'checked':''} onchange="available=this.checked;refreshFilters()"> В наличии</label>
+ <select aria-label="Сортировка" onchange="sort=this.selectedIndex;refreshFilters()">${['По умолчанию','Сначала дешевле','Сначала дороже'].map((x,i)=>`<option ${i===sort?'selected':''}>${x}</option>`).join('')}</select></div>
  <div class=line><small id=count></small><button class=clear onclick="resetFilters()">Сбросить фильтры</button></div>`
 }
 
 function grid() {
-    let a = ids.filter(i => page === 1 ? fav.includes(i) :
-        (!cat || p[i][1] === cat) && (!size || size === p[i][2]) && (!available || !busy.includes(i)) &&
-        p[i][3] >= Number(low) && (!high || p[i][3] <= Number(high)) &&
-        (p[i][0] + ' ' + description(i)).toLowerCase().includes(q.trim().toLowerCase()))
-    if (!page) {
-        if (sort) a.sort((i, j) => (sort === 1 ? 1 : -1) * (p[i][3] - p[j][3]))
-        $('#count').textContent = high && +low > +high ? 'Проверь диапазон цен' : 'Найдено: ' + a.length
-    }
+    const a = ids
+    if (!page) $('#count').textContent = high && +low > +high ? 'Проверь диапазон цен' : 'Найдено: ' + total
+    $('#paging').innerHTML = pagination(offset, total, chunk, 'catalogAt')
     $('.grid').innerHTML = a.map(i => `<article onclick="detail(${i})"><img src="${i}.jpg" alt="${p[i][0]}"><button aria-label="Избранное" onclick="event.stopPropagation();toggle(fav,${i})">${fav.includes(i)?'♥':'♡'}</button><small>${busy.includes(i)?availability[i]:p[i][2]}</small><b>${p[i][0]}</b>${price(p[i][3])}</article>`).join('') || 'Товаров нет'
 }
 
@@ -178,9 +260,9 @@ function detail(i) {
 
 function draw() {
     $('nav').innerHTML = names.map((s, i) => `<button class="${i==page?'on':''}" onclick="go(${i})">${s}${i==2&&cart.length?' '+cart.length:''}</button>`).join('')
-    main.innerHTML = page ? '<h2>' + names[page] + '</h2>' : '<section class=hero>DROP 01 &nbsp; / &nbsp; ' + ids.length + ' ПОЗИЦИЙ<h1>Новый дроп</h1>Каждая вещь в одном экземпляре</section><input placeholder="Поиск по названию и описанию" oninput="q=this.value;grid()"><div class=tabs>' + cats.map((s, i) => `<button class="${i===cat?'on':''}" onclick="cat=${i};draw()">${s}</button>`).join('') + '</div>'
+    main.innerHTML = page ? '<h2>' + names[page] + '</h2>' : '<section class=hero>DROP 01 &nbsp; / &nbsp; ' + ' DROPSTORE<h1>Новый дроп</h1>Каждая вещь в одном экземпляре</section><input placeholder="Поиск по названию и описанию" oninput="q=this.value;refreshFilters()"><div class=tabs>' + cats.map((s, i) => `<button class="${i===cat?'on':''}" onclick="cat=${i};go(0)">${s}</button>`).join('') + '</div>'
     if (page < 2) {
-        main.insertAdjacentHTML('beforeend', '<div class=grid></div>');
+        main.insertAdjacentHTML('beforeend', '<div class=grid></div><div id=paging></div>');
         if (!page) {
             $('input').value = q
             $('.grid').insertAdjacentHTML('beforebegin', filters())
@@ -206,9 +288,12 @@ function draw() {
   ${next.map(s=>`<button onclick="send({id:${o.id},status:'${s}'},this)">${s==='Отменена'?'Отменить':s}</button>`).join(' ')}</section>`
         }
     }
+    if (page === 3) main.insertAdjacentHTML('beforeend', pagination(historyOffset, historyOffset + (moreOrders ? 21 : orders.length), 20, 'historyAt'))
     if (page === 3 && seller === 'owner') {
+        main.insertAdjacentHTML('beforeend', '<button onclick="journal()">Журнал действий</button>')
         const panel = $('details')
         panel.innerHTML += ids.map(i => `<section class="line row"><img src="${i}.jpg"><div><b>${p[i][0]}</b>${p[i][2]}</div><button onclick="editor(${i})">Изменить</button></section>`).join('')
+        panel.innerHTML += pagination(offset, total, chunk, 'catalogAt')
         if (window.keepOpen) panel.open = true
         panel.ontoggle = () => {
             window.keepOpen = panel.open

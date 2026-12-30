@@ -60,6 +60,24 @@ class Integrity:
             with transaction(self.path) as db:
                 self.assertEqual(snapshot(db, self.a, "owner")["orders"], [])
 
+    def test_backup(self):
+        from backend.backup import save, restore, dump
+
+        self.change(self.create(), HELD)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "copy.dsbackup"
+            save(self.path, file)
+            dest = self.another(tmp)
+            restore(file, dest)
+            self.assertEqual(dump(dest), dump(self.path))
+            with self.assertRaises(FileExistsError):
+                restore(file, dest)
+            with transaction(dest) as db:
+                self.assertGreater(buyer_id(db, "next"), self.b)
+            file.write_bytes(file.read_bytes() + b"x")
+            with self.assertRaises(ValueError):
+                restore(file, self.path)
+
 
 class SQLiteIntegrity(Integrity, unittest.TestCase):
     setUp = StoreTest.setUp

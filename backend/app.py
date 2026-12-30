@@ -139,24 +139,8 @@ def create_app(shops, host=f"127.0.0.1:{PORT}"):
             raise Problem("Некорректные товары")
         selected = tuple(map(int, include.split(","))) if include else ()
         buyer, admin, role = identity(request, slug)
-        uid = None
-        if re.fullmatch("[a-zA-Z0-9_-]{43}", buyer):
-            with atomic(shop.target, read=True) as db:
-                row = db.execute(
-                    "SELECT id FROM buyers WHERE token=?", (buyer,)
-                ).fetchone()
-                if row:
-                    uid = row["id"]
-        if uid is None:
-            access.limit((slug, request.client.host, "new"), 120, 60)
-            buyer = secrets.token_urlsafe(32)
-            role = False
-            with transaction(shop.target) as db:
-                uid = buyer_id(db, buyer)
-            issue(response, slug, "buyer", buyer)
-        else:
-            expire_if_needed(shop.target)
-        with atomic(shop.target, read=True) as db:
+
+        def render(db, uid, role):
             result = snapshot(
                 db,
                 uid,
@@ -175,8 +159,31 @@ def create_app(shops, host=f"127.0.0.1:{PORT}"):
                 kind=kind,
                 page=page,
             )
-        result.update(name=shop.name, accent=shop.accent)
-        return result
+            result.update(name=shop.name, accent=shop.accent)
+            return result
+
+        if re.fullmatch("[a-zA-Z0-9_-]{43}", buyer):
+            with atomic(shop.target, read=True) as db:
+                row = db.execute(
+                    "SELECT id FROM buyers WHERE token=?", (buyer,)
+                ).fetchone()
+                if (
+                    row
+                    and not db.execute(
+                        "SELECT 1 FROM orders WHERE status=? AND expires<=? LIMIT 1",
+                        (HELD, int(time.time())),
+                    ).fetchone()
+                ):
+                    return render(db, row["id"], role)
+            if row:
+                with transaction(shop.target) as db:
+                    return render(db, row["id"], role)
+        access.limit((slug, request.client.host, "new"), 120, 60)
+        buyer = secrets.token_urlsafe(32)
+        with transaction(shop.target) as db:
+            uid = buyer_id(db, buyer)
+            issue(response, slug, "buyer", buyer)
+            return render(db, uid, False)
 
     @app.get("/{slug}/audit")
     def audit(

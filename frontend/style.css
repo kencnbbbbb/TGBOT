@@ -48,3 +48,4 @@ dialog{overflow:auto;max-height:90dvh}
 
 :root {--accent:#fa513e;--ink:white}
 header strong {text-transform:uppercase}
+.pager{margin:20px 0}button:disabled{opacity:.42;cursor:default}

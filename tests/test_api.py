@@ -96,6 +96,40 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c("a", "state")["busy"]["0"], "Резерв")
         c("s", "edit", dict(id=0, price=100, description="тест"), 403)
 
+    def test_pagination(self):
+        c = self.call
+        a = c("a", "state?limit=2&sort=1")
+        b = c("a", "state?limit=2&sort=1&offset=2")
+        self.assertEqual(a["total"], 6)
+        self.assertEqual(
+            [r["price"] for r in a["products"] + b["products"]],
+            [4900, 5900, 11900, 12900],
+        )
+        self.assertEqual(c("a", "state?q=%D0%9A%D0%9E%D0%A1%D0%A3%D0%A5")["total"], 1)
+        self.assertEqual(c("a", "state?low=12000&high=13000&category=1")["total"], 1)
+        c("a", "state?limit=1000", status=422)
+        self.assertEqual(c("a", "state?include=0,5&kind=ids")["total"], 2)
+
+    def test_journal(self):
+        c = self.call
+        c("s", "state")
+        c("s", "audit", status=403)
+        c("s", "login", dict(key=self.shops["archive"].keys["owner"]))
+        c("s", "edit", dict(id=1, price=50, description="тест"))
+        c("s", "edit", dict(id=1, price=-1, description="тест"), 400)
+        rows = c("s", "audit")
+        self.assertEqual([r["event"] for r in rows], ["edited", "login"])
+        self.assertNotIn(self.shops["archive"].keys["owner"], str(rows))
+        c("s", "audit", status=403, shop="noir")
+        c("s", "logout", {})
+        c("s", "audit", status=403)
+
+    def test_login_limit(self):
+        self.call("s", "state")
+        for _ in range(6):
+            self.call("s", "login", dict(key="invalid"), 403)
+        self.call("s", "login", dict(key="invalid"), 429)
+
 
 @unittest.skipUnless(
     os.getenv("TEST_DATABASE_URL"), "Set TEST_DATABASE_URL to run PostgreSQL HTTP tests"
