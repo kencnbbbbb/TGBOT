@@ -1,6 +1,6 @@
 """Local demo only. Never expose this development server to the internet."""
 
-import json, os, re, secrets, time, threading, sqlite3
+import json, os, re, secrets, time, threading
 from pathlib import Path
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +24,7 @@ class Server(ThreadingHTTPServer):
             now = time.monotonic()
             key = (slug, token)
             if change:
+                self.sessions = {k: v for k, v in self.sessions.items() if v[1] > now}
                 self.sessions.pop(key, None)
                 if role:
                     self.sessions[(slug, role[0])] = (role[1], now + 28800)

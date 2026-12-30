@@ -89,3 +89,13 @@ class ApiTest(unittest.TestCase):
         self.call("a", "create", {}, 403, origin="http://example.org")
         self.call("a", "login", [], 400)
         self.call("a", "create", dict(items=[0], total=5900), 401)
+
+    def test_manager_can_reserve(self):
+        c = self.call
+        c("s", "state")
+        c("s", "login", dict(key=self.shops["archive"].keys["manager"]))
+        c("a", "state")
+        order = c("a", "create", dict(items=[0], total=5900))
+        c("s", "change", dict(id=order["id"], status="Резерв"))
+        self.assertEqual(c("a", "state")["busy"]["0"], "Резерв")
+        c("s", "edit", dict(id=0, price=100, description="тест"), 403)

@@ -21,7 +21,7 @@ class StoreTest(unittest.TestCase):
         return self.run_action("create", uid, items=[0], total=5900)["id"]
 
     def change(self, oid, status):
-        self.run_action("change", seller=True, id=oid, status=status)
+        self.run_action("change", seller="owner", id=oid, status=status)
 
     def test_isolation(self):
         self.create()
@@ -63,8 +63,29 @@ class StoreTest(unittest.TestCase):
 
     def test_price(self):
         self.create()
-        self.run_action("edit", seller=True, id=0, price=300, description="тест")
+        self.run_action("edit", seller="owner", id=0, price=300, description="тест")
         with transaction(self.path) as db:
-            state = snapshot(db, 1, True)
+            state = snapshot(db, 1, "owner")
             self.assertEqual(state["orders"][0]["total"], 5900)
             self.assertEqual(state["products"][0]["price"], 300)
+
+    def test_unknown_role(self):
+        self.create()
+        with transaction(self.path) as db:
+            self.assertFalse(snapshot(db, self.b, "other")["orders"])
+        with self.assertRaises(Problem):
+            self.run_action("edit", seller="other", id=0, description="", price=1)
+
+    def test_expiry_survives_rejected_change(self):
+        from backend.storage import atomic
+
+        oid = self.create()
+        self.change(oid, HELD)
+        with transaction(self.path) as db:
+            db.execute("UPDATE orders SET expires=1")
+        with self.assertRaises(Problem):
+            self.change(oid, SOLD)
+        with atomic(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT status FROM orders").fetchone()["status"], CANCELLED
+            )

@@ -81,6 +81,7 @@ def occupied(db):
 
 
 def snapshot(db, uid, seller):
+    seller = seller if seller in ("manager", "owner") else False
     query = "SELECT * FROM orders"
     rows = db.execute(
         query + ("" if seller else " WHERE buyer=?") + " ORDER BY id DESC",
@@ -137,7 +138,7 @@ def mutate(db, uid, seller, action, data):
             (uid, json.dumps(items), total, NEW, now),
         )
         return {"id": cur.fetchone()["id"]}
-    if not seller or (seller == "manager" and action != "change"):
+    if seller != "owner" and not (seller == "manager" and action == "change"):
         raise Problem("Только для продавца", 403)
     oid = data.get("id")
     if type(oid) != int or not 0 <= oid < 2**63:

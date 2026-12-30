@@ -51,14 +51,14 @@ class Integrity:
             with transaction(dest) as db:
                 uid = buyer_id(db, "second")
                 self.assertGreater(uid, 1)
-                self.assertEqual(len(snapshot(db, uid, True)["orders"]), 1)
+                self.assertEqual(len(snapshot(db, uid, "owner")["orders"]), 1)
                 self.assertFalse(snapshot(db, uid, False)["orders"])
                 self.assertGreater(
                     mutate(db, uid, False, "create", dict(items=[0], total=5900))["id"],
                     1,
                 )
             with transaction(self.path) as db:
-                self.assertEqual(snapshot(db, self.a, True)["orders"], [])
+                self.assertEqual(snapshot(db, self.a, "owner")["orders"], [])
 
 
 class SQLiteIntegrity(Integrity, unittest.TestCase):
