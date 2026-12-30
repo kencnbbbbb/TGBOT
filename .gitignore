@@ -10,3 +10,4 @@ demo.sqlite*
 __pycache__/
 .venv/
 .private/
+shop-*.sqlite*

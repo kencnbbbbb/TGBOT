@@ -6,4 +6,4 @@ if curl -fsS --max-time 2 http://127.0.0.1:8779/ | grep -q '<title>DropStore'; t
  exit
 fi
 (sleep 1; open http://127.0.0.1:8779/) &
-exec /usr/bin/python3 backend/app.py
+exec /usr/bin/python3 -m backend.app

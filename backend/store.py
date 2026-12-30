@@ -1,6 +1,6 @@
 """One local shop. Every write and expiry check holds a single SQLite transaction."""
 import json
-import sqlite3
+from backend.storage import atomic, migrate
 import time
 from contextlib import contextmanager
 
@@ -21,57 +21,28 @@ class Problem(Exception):
         self.code = code
 
 
+def initialize(path,source=None,products=None):
+    migrate(path,enumerate(PRODUCTS) if products is None else products,source)
+
 @contextmanager
 def transaction(path):
-    db = sqlite3.connect(path, timeout=8)
-    db.row_factory = sqlite3.Row
-    try:
-        db.execute('BEGIN IMMEDIATE')
+    with atomic(path) as db:
         db.execute('UPDATE orders SET status=? WHERE status=? AND expires<=?',
                    (CANCELLED, HELD, int(time.time())))
-        yield db
-        db.commit()
-    finally:
-        db.close()
-
-
-def initialize(path, legacy=None):
-    db = sqlite3.connect(path)
-    try:
-        db.execute('BEGIN IMMEDIATE')
-        if db.execute('PRAGMA user_version').fetchone()[0]:
-            return
-        db.execute('CREATE TABLE products(id INTEGER PRIMARY KEY,name TEXT,category INTEGER,size TEXT,price INTEGER,description TEXT)')
-        db.executemany('INSERT INTO products VALUES(?,?,?,?,?,?)',
-                       [(i,*row) for i,row in enumerate(PRODUCTS)])
-        db.execute('CREATE TABLE buyers(id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL)')
-        db.execute('''CREATE TABLE orders(id INTEGER PRIMARY KEY,buyer INTEGER,items TEXT,
-                   total INTEGER,status TEXT,created INTEGER,expires INTEGER)''')
-        db.execute('CREATE INDEX by_buyer ON orders(buyer,created)')
-        db.execute('CREATE INDEX by_status ON orders(status,expires)')
-        if legacy and legacy.exists():
-            old = sqlite3.connect(legacy)
-            try:
-                tables = {r[0] for r in old.execute("SELECT name FROM sqlite_master")}
-                if 'descriptions' in tables:
-                    db.executemany('UPDATE products SET description=? WHERE id=?',
-                                   old.execute('SELECT body,product FROM descriptions'))
-                if 'orders' in tables:
-                    for oid,token,items,status in old.execute('SELECT id,buyer,items,status FROM orders'):
-                        uid = buyer_id(db,token)
-                        total = sum(PRODUCTS[i][3] for i in json.loads(items))
-                        db.execute('INSERT INTO orders VALUES(?,?,?,?,?,0,NULL)',(oid,uid,items,total,status))
-            finally:
-                old.close()
-        db.execute('PRAGMA user_version=1')
-        db.commit()
-    finally:
-        db.close()
-
+        db.execute('SAVEPOINT request_write')
+        try:
+            yield db
+        except Problem as ex:
+            db.execute('ROLLBACK TO SAVEPOINT request_write')
+            failure=ex
+        else:
+            failure=None
+    if failure:
+        raise failure
 
 def buyer_id(db,token):
-    db.execute('INSERT OR IGNORE INTO buyers(token) VALUES(?)',(token,))
-    return db.execute('SELECT id FROM buyers WHERE token=?',(token,)).fetchone()[0]
+    db.execute('INSERT INTO buyers(token) VALUES(?) ON CONFLICT(token) DO NOTHING',(token,))
+    return db.execute('SELECT id FROM buyers WHERE token=?',(token,)).fetchone()['id']
 
 
 def occupied(db):
@@ -97,31 +68,31 @@ def mutate(db,uid,seller,action,data):
         if (not isinstance(items,list) or not 1<=len(items)<=10 or
             any(type(i)!=int for i in items) or len(set(items))!=len(items)):
             raise Problem('Некорректная корзина')
-        prices = dict(db.execute('SELECT id,price FROM products'))
+        prices = {r['id']:r['price'] for r in db.execute('SELECT id,price FROM products')}
         if not set(items)<=prices.keys():
             raise Problem('Товар не найден',404)
         if db.execute('SELECT 1 FROM orders WHERE buyer=? AND status=?',(uid,NEW)).fetchone():
             raise Problem('Уже есть заявка на рассмотрении',409)
         for seconds,limit in [(300,1),(3600,3),(86400,5)]:
-            if db.execute('SELECT count(*) FROM orders WHERE buyer=? AND created>?',
-                          (uid,now-seconds)).fetchone()[0]>=limit:
+            if db.execute('SELECT count(*) AS n FROM orders WHERE buyer=? AND created>?',
+                          (uid,now-seconds)).fetchone()['n']>=limit:
                 raise Problem('Лимит заявок. Попробуйте позже',429)
         if set(items)&occupied(db).keys():
             raise Problem('Товар уже занят',409)
         total = sum(prices[i] for i in items)
-        if data.get('total')!=total:
+        if type(data.get('total'))!=int or data['total']!=total:
             raise Problem('Цена изменилась. Проверьте корзину',409)
-        cur = db.execute('INSERT INTO orders(buyer,items,total,status,created) VALUES(?,?,?,?,?)',
+        cur = db.execute('INSERT INTO orders(buyer,items,total,status,created) VALUES(?,?,?,?,?) RETURNING id',
                          (uid,json.dumps(items),total,NEW,now))
-        return {'id':cur.lastrowid}
-    if not seller:
+        return {'id':cur.fetchone()['id']}
+    if not seller or (seller=='manager' and action!='change'):
         raise Problem('Только для продавца',403)
     oid = data.get('id')
     if type(oid)!=int or not 0<=oid<2**63:
         raise Problem('Некорректный номер')
     if action=='edit':
         text,price = data.get('description'),data.get('price')
-        if not isinstance(text,str) or len(text)>1200 or type(price)!=int or not 1<=price<=100000000:
+        if not isinstance(text,str) or len(text)>1200 or chr(0) in text or type(price)!=int or not 1<=price<=100000000:
             raise Problem('Проверьте цену и описание')
         if not db.execute('UPDATE products SET description=?,price=? WHERE id=?',
                           (text.strip(),price,oid)).rowcount:

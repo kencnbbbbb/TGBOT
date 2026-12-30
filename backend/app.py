@@ -6,7 +6,7 @@ import re
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from store import initialize, buyer_id, transaction, snapshot, mutate, Problem
+from backend.store import initialize, buyer_id, transaction, snapshot, mutate, Problem
 
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT/'shop.sqlite'
