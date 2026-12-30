@@ -1,0 +1,12 @@
+demo.sqlite*
+
+*.sqlite*
+*.db*
+.env*
+*.pem
+*.key
+*.log
+.DS_Store
+__pycache__/
+.venv/
+.private/

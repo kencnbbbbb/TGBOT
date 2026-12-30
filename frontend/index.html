@@ -1,0 +1,83 @@
+<!doctype html><html lang="ru"><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1"><title>DropStore • Демо</title>
+<style>
+*{box-sizing:border-box}body{background:#101010;color:#fafafa;font:15px Arial;margin:auto;max-width:980px;padding:0 16px 110px}header,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:8px}header{padding:21px 0}strong{font-size:24px;letter-spacing:-1.6px}i{color:#ff5740}button,input,select{cursor:pointer;background:#242424;color:inherit;border:0;border-radius:12px;padding:13px;font:inherit}button:hover{filter:brightness(1.2)}.on{background:#fafafa;color:#111}.hero{background:linear-gradient(90deg,#2c090fee,transparent),url(1.jpg) right 52%/cover;border-radius:22px;padding:27px 19px;margin-bottom:20px}h1{font-size:clamp(35px,6vw,65px);letter-spacing:-.06em;margin:28px 0 8px}small{color:#bbb}input{width:100%;cursor:text}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,43%),1fr));gap:22px 12px;margin:18px 0}@media(min-width:650px){.grid{grid-template-columns:repeat(3,1fr)}}article{position:relative;cursor:pointer}img{width:100%;border-radius:16px;display:block;margin-bottom:10px}article button{position:absolute;top:8px;right:8px;border-radius:50%;padding:0;width:36px;height:36px;background:#111b;font-size:21px}b{display:block;margin:7px 0}.tabs{display:flex;overflow:auto;gap:7px;margin-top:12px}nav{background:#191919;position:fixed;bottom:12px;left:50%;transform:translateX(-50%);padding:6px;border-radius:19px;width:min(94%,510px);box-shadow:0 0 25px #0009}nav button{flex:1;font-size:13px;padding:15px 4px}dialog{background:#181818;color:white;border:0;border-radius:20px;width:min(92%,420px)}dialog::backdrop{background:#000b}dialog img{max-height:43vh;object-fit:cover}.buy{background:#fa513e;color:white;width:100%;margin-top:15px;font-weight:bold}.row{padding:16px 0;border-bottom:1px solid #333}.row img{width:66px;margin:0}.row div{flex:1}p{line-height:1.55}#msg{color:#ff9788}
+
+.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:18px 0 10px}.filters label{color:#bbb;font-size:13px}.filters input,.filters select{margin-top:5px;width:100%;font-size:15px;color:white;padding:11px 8px}.tools input{width:auto;accent-color:#fa513e}.tools select,.tools label,.clear{font-size:14px}.clear{background:none;color:#ff907e;padding-right:0}textarea{width:100%;background:#272727;border:0;border-radius:12px;padding:12px;color:white;font:16px/1.5 Arial;margin:12px 0}#description{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer;padding:18px 0;font-weight:bold}details{margin-top:14px;border-block:1px solid #444}dialog{overflow:auto;max-height:90dvh}
+</style>
+<header><strong>DROP<i>/</i>STORE</strong><small>ДЕМО</small><button onclick="go(3)">Продавец ↗</button></header>
+<div id="msg" role="status"></div><main></main><nav></nav><dialog></dialog>
+<script>
+const $=s=>document.querySelector(s),main=$('main'),d=$('dialog'),names=['Каталог','Избранное','Корзина','Заявки'],cats=['Все','Обувь','Одежда','Сумки'],
+p=[['Denim Classic',2,'W32',5900],['Nike Red',1,'43',11900],['Gucci Marmont',3,'One size',34900],['Nike Wheat',1,'42',12900],['Leather Biker',2,'L',15900],['Grey Hoodie',2,'M',4900]],
+price=n=>n.toLocaleString('ru')+' ₽',ids=[1,4,2,3,5,0],sum=a=>price(a.reduce((n,i)=>n+p[i][3],0))
+let page=0,cat=0,q='',orders=[],busy=[],fav=JSON.parse(localStorage.fav||'[]'),cart=JSON.parse(localStorage.cart||'[]')
+localStorage.buyer ||= crypto.randomUUID()
+function toggle(a,i){a.includes(i)?a.splice(a.indexOf(i),1):a.push(i);localStorage.cart=JSON.stringify(cart);localStorage.fav=JSON.stringify(fav);draw()}
+async function go(n){page=n;$('#msg').textContent='';try{desc=await fetch('/descriptions').then(r=>r.ok?r.json():{});orders=(await (await fetch('/orders')).json()).map(([id,a,s])=>[id,JSON.parse(a),s]);busy=orders.filter(o=>o[2]=='Резерв').flatMap(o=>o[1])}catch{$('#msg').textContent='Сервер недоступен'}draw()}
+function editor(i){
+ d.innerHTML=`<div class=line><h2>${p[i][0]}</h2><button onclick="d.close()">✕</button></div>
+ <label>Описание вещи<textarea maxlength=1200 rows=7 placeholder="Состояние, замеры, материал, дефекты…"></textarea></label>
+ <small id=notice></small><button class=buy onclick="saveText(${i},this)">Сохранить</button>`
+ const t=$('textarea')
+ t.value=description(i)
+ t.oninput=()=>$('#notice').textContent=t.value.length+' / 1200'
+ t.oninput()
+ d.showModal()
+}
+async function saveText(product,button){
+ button.disabled=true
+ const body=$('textarea').value.trim()
+ try{
+ const res=await fetch('/descriptions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({product,body})})
+ if(!res.ok||await res.json()!==true)throw Error()
+ desc[product]=body
+ d.close()
+ draw()
+ $('#msg').textContent='Описание сохранено · '+p[product][0]
+ }catch{button.disabled=false;$('#notice').textContent='Не удалось сохранить. Повтори попытку.'}
+}
+let desc={},low='',high='',size='',available=false,sort=0
+const examples=['Джинсы из тёмного денима. Размер по талии W32.','Красные кроссовки с белой подошвой и сетчатым верхом.','Чёрная стёганая сумка с золотистой цепочкой.','Кеды в карамельном оттенке с контрастными деталями.','Чёрная косуха с металлическими молниями.','Серое худи с капюшоном свободного кроя.']
+const description=i=>desc[i]??examples[i]
+function resetFilters(){low=high=size=q='';available=false;sort=cat=0;draw()}
+function filters(){
+ return `<section class=filters>
+ <label>От, ₽<input type=number min=0 placeholder="0" oninput="low=this.value;grid()"></label>
+ <label>До, ₽<input type=number min=0 placeholder="Без лимита" oninput="high=this.value;grid()"></label>
+ <label>Размер<select onchange="size=this.value;grid()"><option value="">Все</option>${p.map(x=>`<option ${x[2]===size?'selected':''}>${x[2]}</option>`).join('')}</select></label>
+ </section><div class="line tools"><label><input type=checkbox ${available?'checked':''} onchange="available=this.checked;grid()"> В наличии</label>
+ <select aria-label="Сортировка" onchange="sort=this.selectedIndex;grid()">${['По умолчанию','Сначала дешевле','Сначала дороже'].map((x,i)=>`<option ${i===sort?'selected':''}>${x}</option>`).join('')}</select></div>
+ <div class=line><small id=count></small><button class=clear onclick="resetFilters()">Сбросить фильтры</button></div>`
+}
+function grid(){
+ let a=ids.filter(i=>page===1?fav.includes(i):
+ (!cat||p[i][1]===cat)&&(!size||size===p[i][2])&&(!available||!busy.includes(i))&&
+ p[i][3]>=Number(low)&&(!high||p[i][3]<=Number(high))&&
+ (p[i][0]+' '+description(i)).toLowerCase().includes(q.trim().toLowerCase()))
+ if(!page){
+ if(sort)a.sort((i,j)=>(sort===1?1:-1)*(p[i][3]-p[j][3]))
+ $('#count').textContent=high&&+low>+high?'Проверь диапазон цен':'Найдено: '+a.length
+ }
+$('.grid').innerHTML=a.map(i=>`<article onclick="detail(${i})"><img src="${i}.jpg" alt="${p[i][0]}"><button aria-label="Избранное" onclick="event.stopPropagation();toggle(fav,${i})">${fav.includes(i)?'♥':'♡'}</button><small>${busy.includes(i)?'В резерве':p[i][2]}</small><b>${p[i][0]}</b>${price(p[i][3])}</article>`).join('')||'Товаров нет'}
+function detail(i){d.innerHTML=`<img src="${i}.jpg"><div class=line><h2>${p[i][0]}</h2><button onclick="d.close()">✕</button></div>${price(p[i][3])} · Размер <select><option>${p[i][2]}</option></select><b>Описание</b><p id=description></p><button class=buy ${busy.includes(i)?'disabled':''} onclick="d.close();toggle(cart,${i})">${busy.includes(i)?'В резерве':cart.includes(i)?'Убрать из корзины':'Добавить в корзину'}</button>`;$('#description').textContent=description(i)||'Описание пока не добавлено';d.showModal()}
+function draw(){
+$('nav').innerHTML=names.map((s,i)=>`<button class="${i==page?'on':''}" onclick="go(${i})">${s}${i==2&&cart.length?' '+cart.length:''}</button>`).join('')
+main.innerHTML=page?'<h2>'+names[page]+'</h2>':'<section class=hero>DROP 01 &nbsp; / &nbsp; 06 ВЕЩЕЙ<h1>Новый дроп</h1>Каждая вещь в одном экземпляре</section><input placeholder="Поиск по названию и описанию" oninput="q=this.value;grid()"><div class=tabs>'+cats.map((s,i)=>`<button class="${i===cat?'on':''}" onclick="cat=${i};draw()">${s}</button>`).join('')+'</div>'
+if(page<2){main.insertAdjacentHTML('beforeend','<div class=grid></div>');if(!page){
+ $('input').value=q
+ $('.grid').insertAdjacentHTML('beforebegin',filters())
+ const inputs=document.querySelectorAll('.filters input')
+ inputs[0].value=low; inputs[1].value=high
+}grid()}
+if(page===2)main.innerHTML+=cart.length?cart.map(i=>`<section class="line row"><img src="${i}.jpg"><div><b>${p[i][0]} · ${p[i][2]}</b>${price(p[i][3])}</div><button onclick="toggle(cart,${i})">Удалить</button></section>`).join('')+`<h2>Итого ${sum(cart)}</h2><p>Тестовая заявка останется на этом компьютере. Без оплаты.</p><button class=buy onclick="send({items:cart,buyer:localStorage.buyer},this)">Оформить заявку</button>`:'Корзина пока пуста'
+if(page===3)main.innerHTML+='<small>Панель продавца · локальное демо</small><details><summary>Описания товаров · 6</summary></details>'+ (orders.map(([id,a,s])=>`<section class=row><b>№${id} · ${s} · ${sum(a)}</b><p>${a.map(i=>p[i][0]+' / '+p[i][2]).join(', ')}</p>${s==='Новая'?`<button class=on onclick="send({id:${id},status:'Резерв'},this)">В резерв</button>`:''} ${s!='Отменена'?`<button onclick="send({id:${id},status:'Отменена'},this)">Отменить</button>`:''}</section>`).join('')||'<p>Заявок пока нет</p>')
+if(page===3){
+ const panel=$('details')
+ panel.innerHTML+=ids.map(i=>`<section class="line row"><img src="${i}.jpg"><div><b>${p[i][0]}</b>${p[i][2]}</div><button onclick="editor(${i})">Изменить</button></section>`).join('')
+ if(window.keepOpen)panel.open=true
+ panel.ontoggle=()=>{window.keepOpen=panel.open}
+}
+}
+async function send(data,btn){btn.disabled=true;try{let r=await(await fetch('/orders',{method:'POST',body:JSON.stringify(data)})).json();if(r===true&&data.items){cart=[];localStorage.cart='[]'}await go(3);if(r!==true)$('#msg').textContent=r}catch{btn.disabled=false;$('#msg').textContent='Ошибка сохранения'}window.scrollTo(0,0)}
+go(0)
+</script></html>
