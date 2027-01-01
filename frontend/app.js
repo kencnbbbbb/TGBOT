@@ -260,7 +260,7 @@ function detail(i) {
 
 function draw() {
     $('nav').innerHTML = names.map((s, i) => `<button class="${i==page?'on':''}" onclick="go(${i})">${s}${i==2&&cart.length?' '+cart.length:''}</button>`).join('')
-    main.innerHTML = page ? '<h2>' + names[page] + '</h2>' : '<section class=hero>DROP 01 &nbsp; / &nbsp; ' + ' DROPSTORE<h1>Новый дроп</h1>Каждая вещь в одном экземпляре</section><input placeholder="Поиск по названию и описанию" oninput="q=this.value;refreshFilters()"><div class=tabs>' + cats.map((s, i) => `<button class="${i===cat?'on':''}" onclick="cat=${i};go(0)">${s}</button>`).join('') + '</div>'
+    main.innerHTML = page ? '<h2>' + names[page] + '</h2>' : '<section class=hero>DROP 01 &nbsp; / &nbsp; ' + ' STORE<h1>Новый дроп</h1>Каждая вещь в одном экземпляре</section><input placeholder="Поиск по названию и описанию" oninput="q=this.value;refreshFilters()"><div class=tabs>' + cats.map((s, i) => `<button class="${i===cat?'on':''}" onclick="cat=${i};go(0)">${s}</button>`).join('') + '</div>'
     if (page < 2) {
         main.insertAdjacentHTML('beforeend', '<div class=grid></div><div id=paging></div>');
         if (!page) {

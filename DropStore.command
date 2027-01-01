@@ -2,7 +2,7 @@
 set -e
 cd "${0:A:h}"
 url=http://127.0.0.1:8780/archive/
-if curl -fs --max-time 2 "$url" | grep -q '<title>DropStore'; then
+if curl -fs --max-time 2 "$url" | grep -q '<title>Store'; then
  open "$url"
  exit
 fi
